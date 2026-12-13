@@ -518,10 +518,22 @@ def main():
         print(f"   Translated {patched_cnt} hot-update files.")
 
         out_zip = tmp_p / part_name
+        dirs: set[str] = set()
+        files_to_zip = []
+        for fp in sorted(merged_res.rglob("*")):
+            if fp.is_file():
+                arc = fp.relative_to(tmp_p).as_posix()
+                parts = arc.split("/")
+                for i in range(1, len(parts)):
+                    dirs.add("/".join(parts[:i]) + "/")
+                files_to_zip.append((fp, arc))
         with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
-            for fp in sorted(merged_res.rglob("*")):
-                if fp.is_file():
-                    zout.write(fp, fp.relative_to(tmp_p).as_posix())
+            for d in sorted(dirs):
+                zi = zipfile.ZipInfo(d)
+                zi.external_attr = 0o40755 << 16
+                zout.writestr(zi, b"")
+            for fp, arc in files_to_zip:
+                zout.write(fp, arc)
 
         size = out_zip.stat().st_size
         sha256 = hashlib.sha256(out_zip.read_bytes()).hexdigest()
