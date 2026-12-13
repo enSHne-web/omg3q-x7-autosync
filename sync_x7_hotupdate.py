@@ -1,0 +1,500 @@
+import argparse
+import gzip
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import struct
+import tempfile
+import time
+import urllib.request
+import zipfile
+from pathlib import Path
+
+BASE_DIR = Path(__file__).resolve().parent
+MASTER_BIN = BASE_DIR / "x7_master.bin"
+DICT_GZ = BASE_DIR / "vietsub_dict.tsv.gz"
+
+HF_REPO = os.environ.get("HF_REPO", "hoang213/X7-OMG3Q-VietSub")
+HF_MANIFEST_URL = f"https://huggingface.co/datasets/{HF_REPO}/resolve/main/manifest.json"
+X7_GETVERSION_URL = "https://mapisg2.zuiyouxi.com/phone/getversion"
+X7_SIGN_SECRET = "9c98948d313ccdAE962e@#@_Sec"
+X7_PKG_VERSION = "1.4.2350"
+DEFAULT_LAST_VERSION = "1.4.4200"
+
+CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+PROP_LINE_RE = re.compile(r'(m\["([^"]+)"\]\s*=\s*")((?:[^"\\]|\\.)*)(")')
+LUA_LIT_RE = re.compile(r'"([^"\\\r\n]{1,42})"')
+
+OMG_TERMS = [
+    ("[法术]", "[Pháp Thuật]"),
+    ("[物理]", "[Vật Lý]"),
+    ("对敌方单体造成", "Gây cho 1 kẻ địch "),
+    ("对敌方横排造成", "Gây cho hàng ngang địch "),
+    ("对敌方竖排造成", "Gây cho hàng dọc địch "),
+    ("对敌方全体造成", "Gây cho toàn thể địch "),
+    ("对敌方随机", "Lên ngẫu nhiên phe địch "),
+    ("对自身", "cho bản thân "),
+    ("对友方全体", "cho toàn phe ta "),
+    ("攻击的伤害", "% tấn công sát thương"),
+    ("无法释放怒气技能", "không thể dùng kỹ năng nộ khí"),
+    ("无法回复怒气", "không thể hồi nộ khí"),
+    ("无法行动", "không thể hành động"),
+    ("概率", "xác suất "),
+    ("附加", "kèm "),
+    ("持续", "duy trì "),
+    ("回合", " hiệp"),
+    ("怒气技能", "kỹ năng nộ khí"),
+    ("触发天赋技能", "kích hoạt kỹ năng thiên phú"),
+    ("天赋技能", "kỹ năng thiên phú"),
+    ("怒气", "nộ khí"),
+    ("状态下", "ở trạng thái "),
+    ("造成", "gây "),
+    ("恢复", "hồi phục "),
+    ("回复", "hồi "),
+    ("提升", "tăng "),
+    ("增加", "tăng "),
+    ("降低", "giảm "),
+    ("减少", "giảm "),
+    ("免疫", "miễn dịch "),
+    ("驱散", "giải trừ "),
+    ("护盾", "khiên "),
+    ("治疗", "trị liệu "),
+    ("暴击率", "tỷ lệ bạo kích"),
+    ("暴击", "bạo kích"),
+    ("格挡", "đỡ đòn"),
+    ("闪避", "né tránh"),
+    ("命中", "chính xác"),
+    ("免伤", "miễn thương"),
+    ("增伤", "tăng sát thương"),
+    ("伤害", "sát thương"),
+    ("攻击", "tấn công"),
+    ("物防", "vật phòng"),
+    ("法防", "pháp phòng"),
+    ("防御", "phòng thủ"),
+    ("生命", "HP"),
+    ("眩晕", "Choáng"),
+    ("冰冻", "Đóng Băng"),
+    ("灼烧", "Thiêu Đốt"),
+    ("中毒", "Trúng Độc"),
+    ("沉默", "Câm Lặng"),
+    ("封魂", "Phong Hồn"),
+    ("麻痹", "Tê Liệt"),
+    ("流血", "Chảy Máu"),
+    ("释放", "thi triển "),
+    ("触发", "kích hoạt "),
+    ("普攻", "đánh thường"),
+    ("怒攻", "nộ công"),
+    ("每次", "mỗi lần "),
+    ("自身", "bản thân"),
+    ("友方", "phe ta"),
+    ("敌方", "phe địch"),
+    ("目标", "mục tiêu"),
+    ("获得", "nhận "),
+    ("消耗", "tiêu hao "),
+    ("解锁", "mở khóa "),
+    ("激活", "kích hoạt "),
+    ("前往", "Đi đến"),
+    ("领取", "Nhận"),
+    ("确定", "Xác nhận"),
+    ("取消", "Hủy"),
+    ("，", ", "),
+    ("。", "."),
+    ("（", " ("),
+    ("）", ")"),
+    ("：", ": "),
+]
+
+
+class MasterCrypto:
+    def __init__(self, master_bin: Path):
+        raw = master_bin.read_bytes()
+        ints = struct.unpack("<160I", raw)
+        m = list(ints[:128])
+        primes = [p for p in ints[128:] if 0 < p < 128]
+        fib = [1, 2, 3, 5, 8, 13, 21, 34, 55, 89]
+        self.tables = {
+            0: m[:32],
+            1: m[95:127],
+            2: [m[1 + 2 * k] for k in range(32)],
+            3: [m[2 * k] for k in range(32)],
+            4: [m[f] for f in fib],
+            5: [m[p] for p in primes[:32]],
+            6: [x for x in m if x % 2 == 1][:32],
+            7: [x for x in m if x % 2 == 0][:32],
+            8: [m[127 - 2 * k] for k in range(32)],
+            9: [m[126 - 2 * k] for k in range(32)],
+            10: [m[i] for i in range(127, 0, -1) if m[i] % 2 == 1][:32],
+            11: [m[i] for i in range(127, 0, -1) if m[i] % 2 == 0][:32],
+            12: [(m[2 * k] - m[2 * k + 1]) & 0xFF for k in range(32)],
+            13: [(m[1 + 2 * k] - m[2 + 2 * k]) & 0xFF for k in range(32)],
+            14: [(m[2 * k] + m[2 * k + 1]) & 0xFF for k in range(32)],
+            15: [(m[1 + 2 * k] + m[2 + 2 * k]) & 0xFF for k in range(32)],
+        }
+
+    def xor_even(self, data: bytes, idx: int) -> bytes:
+        tbl = self.tables[idx]
+        buf = bytearray(data)
+        w1 = len(buf)
+        w6 = len(tbl)
+        w8 = w1 % w6
+        for i in range(0, w1, 2):
+            buf[i] ^= tbl[(i + w8) % w6] & 0xFF
+        return bytes(buf)
+
+    def decrypt_bytes(self, raw: bytes) -> tuple[bytes, bytes | None]:
+        if len(raw) < 32 or raw[:4] != b"\xfe\xfe\xfe\xfe":
+            return raw, None
+        hdr = raw[:32]
+        return self.xor_even(raw[32:], hdr[9]), hdr
+
+    def encrypt_bytes(self, plain: bytes, hdr: bytes) -> bytes:
+        payload = self.xor_even(plain, hdr[9])
+        new_hdr = bytearray(hdr)
+        struct.pack_into("<I", new_hdr, 4, len(payload))
+        return bytes(new_hdr) + payload
+
+    def decrypt_hex(self, hex_str: str) -> tuple[str, bytes | None]:
+        raw = bytes.fromhex(hex_str)
+        dec, hdr = self.decrypt_bytes(raw)
+        return dec.decode("utf-8", errors="replace"), hdr
+
+    def encrypt_hex(self, plain_str: str, hdr: bytes) -> str:
+        return self.encrypt_bytes(plain_str.encode("utf-8"), hdr).hex().upper()
+
+
+def load_dict() -> dict[str, str]:
+    d: dict[str, str] = {}
+    with gzip.open(DICT_GZ, "rt", encoding="utf-8") as f:
+        for line in f:
+            line = line.rstrip("\r\n")
+            if "\t" in line:
+                k, v = line.split("\t", 1)
+                d[k] = v
+    return d
+
+
+def translate_text(cn: str, glossary: dict[str, str], allow_draft: bool = True) -> str:
+    if not CJK_RE.search(cn):
+        return cn
+    v = glossary.get(cn) or glossary.get(cn.strip())
+    if v and not CJK_RE.search(v):
+        return v
+    if not allow_draft:
+        return cn
+    out = cn
+    for k, rep in OMG_TERMS:
+        if k in out:
+            out = out.replace(k, rep)
+    return re.sub(r" +", " ", out).strip()
+
+
+def patch_pb_bytes(data: bytes, glossary: dict[str, str]) -> bytes | None:
+    """Walk protobuf wire format recursively and translate UTF-8 length-delimited strings."""
+    out = bytearray()
+    i = 0
+    changed = False
+    n = len(data)
+    while i < n:
+        tag_start = i
+        tag = 0
+        shift = 0
+        while i < n:
+            b = data[i]
+            i += 1
+            tag |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        wt = tag & 7
+        if wt == 0:
+            while i < n and (data[i] & 0x80):
+                i += 1
+            if i < n:
+                i += 1
+            out.extend(data[tag_start:i])
+        elif wt == 1:
+            i += 8
+            out.extend(data[tag_start:i])
+        elif wt == 5:
+            i += 4
+            out.extend(data[tag_start:i])
+        elif wt == 2:
+            length = 0
+            shift = 0
+            while i < n:
+                b = data[i]
+                i += 1
+                length |= (b & 0x7F) << shift
+                if not (b & 0x80):
+                    break
+                shift += 7
+            if i + length > n:
+                return None
+            payload = data[i : i + length]
+            i += length
+            sub = patch_pb_bytes(payload, glossary)
+            if sub is not None:
+                payload = sub
+                changed = True
+            else:
+                try:
+                    s = payload.decode("utf-8")
+                    if CJK_RE.search(s):
+                        tr = translate_text(s, glossary, allow_draft=True)
+                        if tr != s:
+                            payload = tr.encode("utf-8")
+                            changed = True
+                except UnicodeDecodeError:
+                    pass
+            # Write tag + varint len + payload
+            t = tag
+            while True:
+                tb = t & 0x7F
+                t >>= 7
+                out.append(tb | (0x80 if t else 0))
+                if not t:
+                    break
+            l = len(payload)
+            while True:
+                lb = l & 0x7F
+                l >>= 7
+                out.append(lb | (0x80 if l else 0))
+                if not l:
+                    break
+            out.extend(payload)
+        else:
+            return None
+    return bytes(out) if changed else None
+
+
+def patch_extracted_resources(res_dir: Path, crypto: MasterCrypto, glossary: dict[str, str]) -> int:
+    patched = 0
+    for fp in res_dir.rglob("*"):
+        if not fp.is_file():
+            continue
+        rel = fp.relative_to(res_dir).as_posix()
+        low = rel.lower()
+
+        if low.endswith(".db"):
+            raw = fp.read_bytes()
+            if not raw.startswith(b"SQLite format 3"):
+                continue
+            conn = sqlite3.connect(str(fp))
+            db_changed = False
+            try:
+                tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() if not r[0].startswith("index_")]
+                for tbl in tables:
+                    cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
+                    if len(cols) < 2:
+                        continue
+                    pk_col = cols[0]
+                    for row in conn.execute(f'SELECT * FROM "{tbl}"').fetchall():
+                        pk = row[0]
+                        if pk == 0:
+                            continue
+                        updates = {}
+                        for ci in range(1, len(cols)):
+                            val = row[ci]
+                            if not isinstance(val, str):
+                                continue
+                            if val.upper().startswith("FEFEFEFE"):
+                                dec, hdr = crypto.decrypt_hex(val)
+                                if hdr is None or "\ufffd" in dec or not CJK_RE.search(dec):
+                                    continue
+                                cells = dec.split(",")
+                                cell_chg = False
+                                for idx, cell in enumerate(cells):
+                                    if CJK_RE.search(cell) and "|" not in cell and ("~" not in cell or "\\~" in cell):
+                                        tr = translate_text(cell, glossary, allow_draft=True)
+                                        if tr != cell:
+                                            cells[idx] = tr
+                                            cell_chg = True
+                                if cell_chg:
+                                    updates[cols[ci]] = crypto.encrypt_hex(",".join(cells), hdr)
+                            elif CJK_RE.search(val) and "|" not in val:
+                                tr = translate_text(val, glossary, allow_draft=True)
+                                if tr != val:
+                                    updates[cols[ci]] = tr
+                        if updates:
+                            set_sql = ", ".join(f'"{k}"=?' for k in updates)
+                            conn.execute(f'UPDATE "{tbl}" SET {set_sql} WHERE "{pk_col}"=?', [*updates.values(), pk])
+                            db_changed = True
+                if db_changed:
+                    conn.commit()
+                    patched += 1
+            finally:
+                conn.close()
+
+        elif low.endswith(".pb"):
+            raw = fp.read_bytes()
+            new_pb = patch_pb_bytes(raw, glossary)
+            if new_pb is not None:
+                fp.write_bytes(new_pb)
+                patched += 1
+
+        elif low.endswith("properties.lua"):
+            plain, hdr = crypto.decrypt_bytes(fp.read_bytes())
+            if hdr is not None:
+                txt = plain.decode("utf-8", errors="replace")
+                new_txt = PROP_LINE_RE.sub(
+                    lambda m: f"{m.group(1)}{translate_text(m.group(3), glossary, allow_draft=True)}{m.group(4)}"
+                    if CJK_RE.search(m.group(3))
+                    else m.group(0),
+                    txt,
+                )
+                if new_txt != txt:
+                    fp.write_bytes(crypto.encrypt_bytes(new_txt.encode("utf-8"), hdr))
+                    patched += 1
+
+        elif low.endswith("basenumberimage.lua"):
+            plain, hdr = crypto.decrypt_bytes(fp.read_bytes())
+            if hdr is not None:
+                txt = plain.decode("utf-8", errors="replace")
+                new_txt = txt.replace('"万"', '"Vạn"').replace('"亿"', '"Ức"')
+                if new_txt != txt:
+                    fp.write_bytes(crypto.encrypt_bytes(new_txt.encode("utf-8"), hdr))
+                    patched += 1
+
+        elif low.endswith("config.lua") and "system/config.lua" not in low:
+            plain, hdr = crypto.decrypt_bytes(fp.read_bytes())
+            if hdr is not None:
+                txt = plain.decode("utf-8", errors="replace")
+                new_txt = re.sub(r"setAnimationInterval\s*\([^)]+\)", "setAnimationInterval(1.0 / 120.0)", txt)
+                if new_txt != txt:
+                    fp.write_bytes(crypto.encrypt_bytes(new_txt.encode("utf-8"), hdr))
+                    patched += 1
+
+        elif low.endswith(".lua"):
+            plain, hdr = crypto.decrypt_bytes(fp.read_bytes())
+            if hdr is not None:
+                txt = plain.decode("utf-8", errors="replace")
+                if CJK_RE.search(txt):
+                    new_txt = LUA_LIT_RE.sub(
+                        lambda m: f'"{translate_text(m.group(1), glossary, allow_draft=False)}"'
+                        if CJK_RE.search(m.group(1))
+                        else m.group(0),
+                        txt,
+                    )
+                    if new_txt != txt:
+                        fp.write_bytes(crypto.encrypt_bytes(new_txt.encode("utf-8"), hdr))
+                        patched += 1
+
+    return patched
+
+
+def query_x7_version(script_version: str) -> dict:
+    params = {
+        "gn": "xsg",
+        "os": "android",
+        "packageVersion": X7_PKG_VERSION,
+        "pl": "x7sy",
+        "scriptVersion": script_version,
+        "time": str(int(time.time())),
+    }
+    raw = "".join(f"{k}={params[k]}" for k in sorted(params)) + X7_SIGN_SECRET
+    sign = hashlib.md5(raw.encode("utf-8")).hexdigest()
+    qs = "&".join(f"{k}={params[k]}" for k in params) + f"&sign={sign}"
+    req = urllib.request.Request(f"{X7_GETVERSION_URL}?{qs}", headers={"User-Agent": "OMG3Q-Sync/1.0"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode("utf-8"))
+
+
+def download_file(url: str, dst: Path):
+    req = urllib.request.Request(url, headers={"User-Agent": "OMG3Q-Sync/1.0"})
+    with urllib.request.urlopen(req, timeout=120) as r, open(dst, "wb") as f:
+        shutil.copyfileobj(r, f)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--dry-run", action="store_true", help="Check version only, do not upload")
+    args = parser.parse_args()
+
+    print(f"1. Fetching manifest from {HF_MANIFEST_URL}...")
+    with urllib.request.urlopen(HF_MANIFEST_URL, timeout=20) as r:
+        manifest = json.loads(r.read().decode("utf-8"))
+
+    cur_ver = manifest.get("x7_tar_version") or DEFAULT_LAST_VERSION
+    print(f"   Current HF x7_tar_version = {cur_ver}, total_parts = {manifest.get('total_parts')}")
+
+    print(f"2. Querying X7game getversion for scriptVersion={cur_ver}...")
+    ver_info = query_x7_version(cur_ver)
+    if ver_info.get("errornu") != "0":
+        raise RuntimeError(f"X7 getversion error: {ver_info}")
+
+    scripts = ver_info.get("script") or []
+    if not scripts:
+        print("   No new hot-update from X7game. Hugging Face is already up-to-date!")
+        return
+
+    latest_pkg = scripts[-1]
+    new_ver = latest_pkg["tar_version"]
+    print(f"   NEW HOT-UPDATE FOUND: {cur_ver} -> {new_ver} ({len(scripts)} package(s))")
+    if args.dry_run:
+        return
+
+    hf_token = os.environ.get("HF_TOKEN", "").strip()
+    if not hf_token:
+        raise RuntimeError("HF_TOKEN environment variable is required to upload to Hugging Face")
+
+    crypto = MasterCrypto(MASTER_BIN)
+    glossary = load_dict()
+    print(f"   Loaded {len(glossary):,} dictionary entries.")
+
+    static_url = ver_info.get("static_url") or "http://static.zuiyouxi.com/sg2/resOL"
+    next_idx = len(manifest["parts"]) + 1
+    part_name = f"res_part_{next_idx:02d}.zip"
+
+    with tempfile.TemporaryDirectory() as tmp:
+        tmp_p = Path(tmp)
+        merged_res = tmp_p / "Resources"
+        merged_res.mkdir(parents=True, exist_ok=True)
+
+        for idx, pkg in enumerate(scripts):
+            zip_path = tmp_p / f"pkg_{idx}.zip"
+            with open(zip_path, "wb") as out_f:
+                for fn in pkg["files"]:
+                    part_tmp = tmp_p / fn
+                    dl_url = f"{static_url}{pkg['path']}/{fn}"
+                    print(f"   Downloading {dl_url}...")
+                    download_file(dl_url, part_tmp)
+                    out_f.write(part_tmp.read_bytes())
+                    part_tmp.unlink()
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                zf.extractall(tmp_p)
+            zip_path.unlink()
+
+        patched_cnt = patch_extracted_resources(merged_res, crypto, glossary)
+        print(f"   Translated {patched_cnt} hot-update files.")
+
+        out_zip = tmp_p / part_name
+        with zipfile.ZipFile(out_zip, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+            for fp in sorted(merged_res.rglob("*")):
+                if fp.is_file():
+                    zout.write(fp, fp.relative_to(tmp_p).as_posix())
+
+        size = out_zip.stat().st_size
+        sha256 = hashlib.sha256(out_zip.read_bytes()).hexdigest()
+        manifest["parts"].append({"filename": part_name, "size": size, "sha256": sha256})
+        manifest["total_parts"] = len(manifest["parts"])
+        manifest["x7_tar_version"] = new_ver
+        manifest["x7_svn"] = latest_pkg.get("mSvnVer", manifest.get("x7_svn", 0))
+        manifest["x7_csv_svn"] = latest_pkg.get("mCsvSvnVer", manifest.get("x7_csv_svn", 0))
+
+        mf_out = tmp_p / "manifest.json"
+        mf_out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+
+        from huggingface_hub import HfApi
+
+        api = HfApi(token=hf_token)
+        print(f"3. Uploading {part_name} ({size / 1048576:.2f} MB) and manifest.json to {HF_REPO}...")
+        api.upload_file(path_or_fileobj=str(out_zip), path_in_repo=part_name, repo_id=HF_REPO, repo_type="dataset")
+        api.upload_file(path_or_fileobj=str(mf_out), path_in_repo="manifest.json", repo_id=HF_REPO, repo_type="dataset")
+        print(f"DONE! Synced {cur_ver} -> {new_ver} as {part_name}.")
+
+
+if __name__ == "__main__":
+    main()

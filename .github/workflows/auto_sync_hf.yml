@@ -1,0 +1,27 @@
+name: Auto Sync X7 OMG3Q HotUpdate to HuggingFace
+
+on:
+  schedule:
+    - cron: '0 */2 * * *'  # Tu dong kiem tra moi 2 tieng
+  workflow_dispatch:       # Cho phep bam chay thu cong bat ky luc nao
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Check X7 hot-update and sync to Hugging Face
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          HF_REPO: hoang213/X7-OMG3Q-VietSub
+        run: python sync_x7_hotupdate.py
