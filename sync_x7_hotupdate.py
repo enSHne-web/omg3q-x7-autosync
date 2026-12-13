@@ -408,9 +408,38 @@ def download_file(url: str, dst: Path):
         shutil.copyfileobj(r, f)
 
 
+def cleanup_hf_repo(api, manifest: dict):
+    """Remove obsolete APKs / stray res_part zips not in manifest, then squash Git LFS history."""
+    keep = {".gitattributes", "README.md", "manifest.json"}
+    if manifest.get("apk"):
+        keep.add(manifest["apk"])
+    for p in manifest.get("parts", []):
+        if p.get("filename"):
+            keep.add(p["filename"])
+
+    files = api.list_repo_files(repo_id=HF_REPO, repo_type="dataset")
+    deleted = 0
+    for f in files:
+        if f in keep:
+            continue
+        if f.endswith(".apk") or f.startswith("res_part_"):
+            print(f"   Deleting obsolete file from HF: {f}")
+            api.delete_file(path_in_repo=f, repo_id=HF_REPO, repo_type="dataset", commit_message=f"Remove obsolete {f}")
+            deleted += 1
+
+    print(f"   Squashing commit history on {HF_REPO} to reclaim LFS storage (deleted {deleted} obsolete file(s))...")
+    api.super_squash_history(
+        repo_id=HF_REPO,
+        repo_type="dataset",
+        commit_message="Auto-squash history to reclaim LFS storage",
+    )
+    print("   History squashed successfully!")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="Check version only, do not upload")
+    parser.add_argument("--cleanup-now", action="store_true", help="Force cleanup obsolete files and squash HF history")
     args = parser.parse_args()
 
     print(f"1. Fetching manifest from {HF_MANIFEST_URL}...")
@@ -428,6 +457,13 @@ def main():
     scripts = ver_info.get("script") or []
     if not scripts:
         print("   No new hot-update from X7game. Hugging Face is already up-to-date!")
+        if args.cleanup_now and not args.dry_run:
+            hf_token = os.environ.get("HF_TOKEN", "").strip()
+            if not hf_token:
+                raise RuntimeError("HF_TOKEN environment variable is required for cleanup")
+            from huggingface_hub import HfApi
+
+            cleanup_hf_repo(HfApi(token=hf_token), manifest)
         return
 
     latest_pkg = scripts[-1]
@@ -445,13 +481,24 @@ def main():
     print(f"   Loaded {len(glossary):,} dictionary entries.")
 
     static_url = ver_info.get("static_url") or "http://static.zuiyouxi.com/sg2/resOL"
-    next_idx = len(manifest["parts"]) + 1
-    part_name = f"res_part_{next_idx:02d}.zip"
+    part_name = "res_part_16.zip"
 
     with tempfile.TemporaryDirectory() as tmp:
         tmp_p = Path(tmp)
         merged_res = tmp_p / "Resources"
         merged_res.mkdir(parents=True, exist_ok=True)
+
+        # Merge into existing res_part_16.zip so we never accumulate res_part_17, 18, 19...
+        existing_p16_url = f"https://huggingface.co/datasets/{HF_REPO}/resolve/main/{part_name}"
+        try:
+            existing_p16 = tmp_p / "existing_part16.zip"
+            print(f"   Downloading existing {part_name} to merge in-place...")
+            download_file(existing_p16_url, existing_p16)
+            with zipfile.ZipFile(existing_p16, "r") as zf:
+                zf.extractall(tmp_p)
+            existing_p16.unlink()
+        except Exception as e:
+            print(f"   No existing {part_name} to merge ({e}), creating fresh.")
 
         for idx, pkg in enumerate(scripts):
             zip_path = tmp_p / f"pkg_{idx}.zip"
@@ -478,6 +525,8 @@ def main():
 
         size = out_zip.stat().st_size
         sha256 = hashlib.sha256(out_zip.read_bytes()).hexdigest()
+        # Keep base res_part_01..15 + single merged res_part_16.zip
+        manifest["parts"] = [p for p in manifest["parts"] if p["filename"] != part_name]
         manifest["parts"].append({"filename": part_name, "size": size, "sha256": sha256})
         manifest["total_parts"] = len(manifest["parts"])
         manifest["x7_tar_version"] = new_ver
@@ -490,10 +539,12 @@ def main():
         from huggingface_hub import HfApi
 
         api = HfApi(token=hf_token)
-        print(f"3. Uploading {part_name} ({size / 1048576:.2f} MB) and manifest.json to {HF_REPO}...")
+        print(f"3. Uploading merged {part_name} ({size / 1048576:.2f} MB) and manifest.json to {HF_REPO}...")
         api.upload_file(path_or_fileobj=str(out_zip), path_in_repo=part_name, repo_id=HF_REPO, repo_type="dataset")
         api.upload_file(path_or_fileobj=str(mf_out), path_in_repo="manifest.json", repo_id=HF_REPO, repo_type="dataset")
-        print(f"DONE! Synced {cur_ver} -> {new_ver} as {part_name}.")
+        print("4. Cleaning obsolete files and squashing HF history...")
+        cleanup_hf_repo(api, manifest)
+        print(f"DONE! Synced {cur_ver} -> {new_ver} into merged {part_name}.")
 
 
 if __name__ == "__main__":

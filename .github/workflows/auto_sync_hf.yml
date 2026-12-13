@@ -4,6 +4,12 @@ on:
   schedule:
     - cron: '0 */2 * * *'  # Tu dong kiem tra moi 2 tieng
   workflow_dispatch:       # Cho phep bam chay thu cong bat ky luc nao
+    inputs:
+      force_cleanup:
+        description: 'Don dep file cu va nen lich su Hugging Face ngay lap tuc'
+        required: false
+        default: 'false'
+        type: boolean
 
 jobs:
   sync:
@@ -24,4 +30,10 @@ jobs:
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
           HF_REPO: hoang213/X7-OMG3Q-VietSub
-        run: python sync_x7_hotupdate.py
+          FORCE_CLEANUP: ${{ github.event.inputs.force_cleanup }}
+        run: |
+          if [ "$FORCE_CLEANUP" = "true" ]; then
+            python sync_x7_hotupdate.py --cleanup-now
+          else
+            python sync_x7_hotupdate.py
+          fi
