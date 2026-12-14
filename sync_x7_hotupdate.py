@@ -402,10 +402,21 @@ def query_x7_version(script_version: str) -> dict:
         return json.loads(r.read().decode("utf-8"))
 
 
-def download_file(url: str, dst: Path):
-    req = urllib.request.Request(url, headers={"User-Agent": "OMG3Q-Sync/1.0"})
-    with urllib.request.urlopen(req, timeout=120) as r, open(dst, "wb") as f:
-        shutil.copyfileobj(r, f)
+def download_file(url: str, dst: Path, fallback_url: str | None = None):
+    urls = [url] + ([fallback_url] if fallback_url and fallback_url != url else [])
+    last_err = None
+    for attempt in range(3):
+        for u in urls:
+            try:
+                req = urllib.request.Request(u, headers={"User-Agent": "OMG3Q-Sync/1.0"})
+                with urllib.request.urlopen(req, timeout=60) as r, open(dst, "wb") as f:
+                    shutil.copyfileobj(r, f)
+                return
+            except Exception as e:
+                last_err = e
+                print(f"   [Retry {attempt+1}] {u} failed: {e}")
+                time.sleep(2)
+    raise last_err
 
 
 def cleanup_hf_repo(api, manifest: dict):
@@ -481,6 +492,7 @@ def main():
     print(f"   Loaded {len(glossary):,} dictionary entries.")
 
     static_url = ver_info.get("static_url") or "http://static.zuiyouxi.com/sg2/resOL"
+    spare_url = ver_info.get("spare_static_url") or "http://static1.zuiyouxi.com/sg2/resOL"
     part_name = "res_part_16.zip"
 
     with tempfile.TemporaryDirectory() as tmp:
@@ -506,8 +518,9 @@ def main():
                 for fn in pkg["files"]:
                     part_tmp = tmp_p / fn
                     dl_url = f"{static_url}{pkg['path']}/{fn}"
+                    fb_url = f"{spare_url}{pkg['path']}/{fn}"
                     print(f"   Downloading {dl_url}...")
-                    download_file(dl_url, part_tmp)
+                    download_file(dl_url, part_tmp, fallback_url=fb_url)
                     out_f.write(part_tmp.read_bytes())
                     part_tmp.unlink()
             with zipfile.ZipFile(zip_path, "r") as zf:
