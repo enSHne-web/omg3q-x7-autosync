@@ -100,7 +100,7 @@ OMG_TERMS = [
     ("领取", "Nhận"),
     ("确定", "Xác nhận"),
     ("取消", "Hủy"),
-    ("，", ", "),
+    ("，", "; "),
     ("。", "."),
     ("（", " ("),
     ("）", ")"),
@@ -308,8 +308,8 @@ def patch_extracted_resources(res_dir: Path, crypto: MasterCrypto, glossary: dic
                                 cell_chg = False
                                 for idx, cell in enumerate(cells):
                                     if CJK_RE.search(cell) and "|" not in cell and ("~" not in cell or "\\~" in cell):
-                                        tr = translate_text(cell, glossary, allow_draft=True)
-                                        if tr != cell:
+                                        tr = translate_text(cell, glossary, allow_draft=True).replace(",", ";")
+                                        if tr != cell and "|" not in tr and "~" not in tr.replace("\\~", ""):
                                             cells[idx] = tr
                                             cell_chg = True
                                 if cell_chg:
