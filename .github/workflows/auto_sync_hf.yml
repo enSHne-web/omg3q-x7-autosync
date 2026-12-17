@@ -2,7 +2,7 @@ name: Auto Sync X7 OMG3Q HotUpdate to HuggingFace
 
 on:
   schedule:
-    - cron: '0 */2 * * *'  # Tu dong kiem tra moi 2 tieng
+    - cron: '*/30 * * * *' # Tu dong kiem tra moi 30 phut
   workflow_dispatch:       # Cho phep bam chay thu cong bat ky luc nao
     inputs:
       force_cleanup:

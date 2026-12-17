@@ -270,6 +270,27 @@ def patch_pb_bytes(data: bytes, glossary: dict[str, str]) -> bytes | None:
     return bytes(out) if changed else None
 
 
+def sanitize_db_cell(orig: str, tr: str) -> str | None:
+    if not tr or tr == orig:
+        return None
+    tr = tr.replace(",", ";").replace("\r", " ").replace("\n", " ")
+    if "|" in tr or "~" in tr.replace("\\~", ""):
+        return None
+    if orig.count("%") != tr.count("%"):
+        return None
+    return tr
+
+
+def is_safe_lua_literal(orig: str, tr: str) -> bool:
+    if not tr or tr == orig:
+        return False
+    if '"' in tr or "\\" in tr or "\n" in tr or "\r" in tr:
+        return False
+    if orig.count("%") != tr.count("%"):
+        return False
+    return True
+
+
 def patch_extracted_resources(res_dir: Path, crypto: MasterCrypto, glossary: dict[str, str]) -> int:
     patched = 0
     for fp in res_dir.rglob("*"):
@@ -282,10 +303,12 @@ def patch_extracted_resources(res_dir: Path, crypto: MasterCrypto, glossary: dic
             raw = fp.read_bytes()
             if not raw.startswith(b"SQLite format 3"):
                 continue
+            orig_backup = raw
             conn = sqlite3.connect(str(fp))
             db_changed = False
+            db_failed = False
             try:
-                tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() if not r[0].startswith("index_")]
+                tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() if not r[0].startswith("index_") and r[0] not in ("android_metadata", "sqlite_sequence")]
                 for tbl in tables:
                     cols = [r[1] for r in conn.execute(f'PRAGMA table_info("{tbl}")').fetchall()]
                     if len(cols) < 2:
@@ -304,19 +327,29 @@ def patch_extracted_resources(res_dir: Path, crypto: MasterCrypto, glossary: dic
                                 dec, hdr = crypto.decrypt_hex(val)
                                 if hdr is None or "\ufffd" in dec or not CJK_RE.search(dec):
                                     continue
-                                cells = dec.split(",")
+                                orig_cells = dec.split(",")
+                                cells = list(orig_cells)
                                 cell_chg = False
                                 for idx, cell in enumerate(cells):
                                     if CJK_RE.search(cell) and "|" not in cell and ("~" not in cell or "\\~" in cell):
-                                        tr = translate_text(cell, glossary, allow_draft=True).replace(",", ";")
-                                        if tr != cell and "|" not in tr and "~" not in tr.replace("\\~", ""):
+                                        tr = sanitize_db_cell(cell, translate_text(cell, glossary, allow_draft=True))
+                                        if tr is not None:
                                             cells[idx] = tr
                                             cell_chg = True
                                 if cell_chg:
-                                    updates[cols[ci]] = crypto.encrypt_hex(",".join(cells), hdr)
-                            elif CJK_RE.search(val) and "|" not in val:
-                                tr = translate_text(val, glossary, allow_draft=True)
-                                if tr != val:
+                                    joined = ",".join(cells)
+                                    # HARD STRUCTURAL INVARIANT: exact same column, pipe, tilde, and newline counts
+                                    if (
+                                        len(joined.split(",")) == len(orig_cells)
+                                        and joined.count("|") == dec.count("|")
+                                        and joined.count("~") == dec.count("~")
+                                        and joined.count("\n") == dec.count("\n")
+                                        and joined.count("\r") == dec.count("\r")
+                                    ):
+                                        updates[cols[ci]] = crypto.encrypt_hex(joined, hdr)
+                            elif CJK_RE.search(val) and "|" not in val and ("~" not in val or "\\~" in val):
+                                tr = sanitize_db_cell(val, translate_text(val, glossary, allow_draft=True))
+                                if tr is not None:
                                     updates[cols[ci]] = tr
                         if updates:
                             set_sql = ", ".join(f'"{k}"=?' for k in updates)
@@ -324,9 +357,19 @@ def patch_extracted_resources(res_dir: Path, crypto: MasterCrypto, glossary: dic
                             db_changed = True
                 if db_changed:
                     conn.commit()
-                    patched += 1
+                    # Post-commit integrity check
+                    chk = conn.execute("PRAGMA quick_check").fetchone()
+                    if not chk or chk[0] != "ok":
+                        db_failed = True
+                    else:
+                        patched += 1
+            except Exception as e:
+                print(f"   [WARN] Reverting {rel} due to DB patch error: {e}")
+                db_failed = True
             finally:
                 conn.close()
+            if db_failed:
+                fp.write_bytes(orig_backup)
 
         elif low.endswith(".pb"):
             raw = fp.read_bytes()
@@ -339,12 +382,15 @@ def patch_extracted_resources(res_dir: Path, crypto: MasterCrypto, glossary: dic
             plain, hdr = crypto.decrypt_bytes(fp.read_bytes())
             if hdr is not None:
                 txt = plain.decode("utf-8", errors="replace")
-                new_txt = PROP_LINE_RE.sub(
-                    lambda m: f"{m.group(1)}{translate_text(m.group(3), glossary, allow_draft=True)}{m.group(4)}"
-                    if CJK_RE.search(m.group(3))
-                    else m.group(0),
-                    txt,
-                )
+                def _sub_prop(m):
+                    orig = m.group(3)
+                    if not CJK_RE.search(orig):
+                        return m.group(0)
+                    tr = translate_text(orig, glossary, allow_draft=True)
+                    if is_safe_lua_literal(orig, tr):
+                        return f"{m.group(1)}{tr}{m.group(4)}"
+                    return m.group(0)
+                new_txt = PROP_LINE_RE.sub(_sub_prop, txt)
                 if new_txt != txt:
                     fp.write_bytes(crypto.encrypt_bytes(new_txt.encode("utf-8"), hdr))
                     patched += 1
@@ -372,12 +418,15 @@ def patch_extracted_resources(res_dir: Path, crypto: MasterCrypto, glossary: dic
             if hdr is not None:
                 txt = plain.decode("utf-8", errors="replace")
                 if CJK_RE.search(txt):
-                    new_txt = LUA_LIT_RE.sub(
-                        lambda m: f'"{translate_text(m.group(1), glossary, allow_draft=False)}"'
-                        if CJK_RE.search(m.group(1))
-                        else m.group(0),
-                        txt,
-                    )
+                    def _sub_lua(m):
+                        orig = m.group(1)
+                        if not CJK_RE.search(orig):
+                            return m.group(0)
+                        tr = translate_text(orig, glossary, allow_draft=False)
+                        if is_safe_lua_literal(orig, tr):
+                            return f'"{tr}"'
+                        return m.group(0)
+                    new_txt = LUA_LIT_RE.sub(_sub_lua, txt)
                     if new_txt != txt:
                         fp.write_bytes(crypto.encrypt_bytes(new_txt.encode("utf-8"), hdr))
                         patched += 1
