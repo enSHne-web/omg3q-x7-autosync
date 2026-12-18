@@ -338,11 +338,11 @@ def patch_extracted_resources(res_dir: Path, crypto: MasterCrypto, glossary: dic
                                             cell_chg = True
                                 if cell_chg:
                                     joined = ",".join(cells)
-                                    # HARD STRUCTURAL INVARIANT: exact same column, pipe, tilde, and newline counts
+                                    # HARD STRUCTURAL INVARIANT: exact same column, pipe, unescaped-tilde, and newline counts
                                     if (
                                         len(joined.split(",")) == len(orig_cells)
                                         and joined.count("|") == dec.count("|")
-                                        and joined.count("~") == dec.count("~")
+                                        and joined.replace("\\~", "").count("~") == dec.replace("\\~", "").count("~")
                                         and joined.count("\n") == dec.count("\n")
                                         and joined.count("\r") == dec.count("\r")
                                     ):
@@ -496,11 +496,35 @@ def cleanup_hf_repo(api, manifest: dict):
     print("   History squashed successfully!")
 
 
+def run_self_test():
+    # Verify escaped \~ (BabelTime comma escape) is allowed while raw delimiters & % mismatches are blocked
+    assert sanitize_db_cell("少年，英雄", "Thiếu niên\\~ anh hùng") == "Thiếu niên\\~ anh hùng", "Escaped \\~ must be allowed"
+    assert sanitize_db_cell("A，B", "A, B") == "A; B", "Raw comma must be converted to semicolon"
+    assert sanitize_db_cell("A", "A|B") is None, "Raw pipe must be rejected"
+    assert sanitize_db_cell("A", "A~B") is None, "Unescaped tilde must be rejected"
+    assert sanitize_db_cell("Gây %s sát thương", "Gây sát thương") is None, "Format % mismatch must be rejected"
+    # Verify post-join row invariant allows escaped \~ without counting it as array separator ~
+    orig = "男主角,少年，英雄,217|50~174|50"
+    joined = "Nam Chủ Tướng,Thiếu niên\\~ anh hùng,217|50~174|50"
+    assert len(joined.split(",")) == len(orig.split(","))
+    assert joined.count("|") == orig.count("|")
+    assert joined.replace("\\~", "").count("~") == orig.replace("\\~", "").count("~")
+    assert is_safe_lua_literal("攻击+%d%%", "Công+%d%%")
+    assert not is_safe_lua_literal("攻击+%d%%", 'Công "+%d%%')
+    assert not is_safe_lua_literal("攻击+%d", "Công+")
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--dry-run", action="store_true", help="Check version only, do not upload")
     parser.add_argument("--cleanup-now", action="store_true", help="Force cleanup obsolete files and squash HF history")
+    parser.add_argument("--self-test", action="store_true", help="Run invariant self-tests and exit")
     args = parser.parse_args()
+
+    run_self_test()
+    if args.self_test:
+        print("SELF-TEST OK!")
+        return
 
     print(f"1. Fetching manifest from {HF_MANIFEST_URL}...")
     with urllib.request.urlopen(HF_MANIFEST_URL, timeout=20) as r:
