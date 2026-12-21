@@ -270,6 +270,47 @@ def patch_pb_bytes(data: bytes, glossary: dict[str, str]) -> bytes | None:
     return bytes(out) if changed else None
 
 
+_STRUCT_TOK_RE = re.compile(r"(\\\~|\||<[^>]*>|@)")
+
+
+def translate_structured_db_cell(cell: str, glossary: dict[str, str]) -> str | None:
+    """Translate CJK inside structured cells (containing '|', '\\~', or '<...>') without altering delimiters."""
+    if not CJK_RE.search(cell):
+        return None
+    tokens = _STRUCT_TOK_RE.split(cell)
+    changed = False
+    out = []
+    for tok in tokens:
+        if not tok:
+            continue
+        if tok in ("\\~", "|", "@") or (tok.startswith("<") and tok.endswith(">")):
+            out.append(tok)
+            continue
+        if CJK_RE.search(tok):
+            sub_parts = tok.split("~") if "~" in tok else [tok]
+            new_subs = []
+            for sp in sub_parts:
+                if CJK_RE.search(sp):
+                    tr = translate_text(sp, glossary, allow_draft=True)
+                    tr = tr.replace(",", ";").replace("\r", " ").replace("\n", " ").replace("|", "/").replace("~", "")
+                    if tr and tr != sp and sp.count("%") == tr.count("%"):
+                        new_subs.append(tr)
+                        changed = True
+                        continue
+                new_subs.append(sp)
+            out.append("~".join(new_subs))
+        else:
+            out.append(tok)
+    if not changed:
+        return None
+    res = "".join(out)
+    if res.count("|") != cell.count("|") or res.replace("\\~", "").count("~") != cell.replace("\\~", "").count("~"):
+        return None
+    if cell.count("%") != res.count("%"):
+        return None
+    return res
+
+
 def sanitize_db_cell(orig: str, tr: str) -> str | None:
     if not tr or tr == orig:
         return None
@@ -331,11 +372,15 @@ def patch_extracted_resources(res_dir: Path, crypto: MasterCrypto, glossary: dic
                                 cells = list(orig_cells)
                                 cell_chg = False
                                 for idx, cell in enumerate(cells):
-                                    if CJK_RE.search(cell) and "|" not in cell and ("~" not in cell or "\\~" in cell):
+                                    if not CJK_RE.search(cell):
+                                        continue
+                                    if "|" not in cell and ("~" not in cell or "\\~" in cell):
                                         tr = sanitize_db_cell(cell, translate_text(cell, glossary, allow_draft=True))
-                                        if tr is not None:
-                                            cells[idx] = tr
-                                            cell_chg = True
+                                    else:
+                                        tr = translate_structured_db_cell(cell, glossary)
+                                    if tr is not None:
+                                        cells[idx] = tr
+                                        cell_chg = True
                                 if cell_chg:
                                     joined = ",".join(cells)
                                     # HARD STRUCTURAL INVARIANT: exact same column, pipe, unescaped-tilde, and newline counts
