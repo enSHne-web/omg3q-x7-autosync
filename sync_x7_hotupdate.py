@@ -26,7 +26,11 @@ DEFAULT_LAST_VERSION = "1.4.4200"
 
 CJK_RE = re.compile(r"[\u4e00-\u9fff]")
 PROP_LINE_RE = re.compile(r'(m\["([^"]+)"\]\s*=\s*")((?:[^"\\]|\\.)*)(")')
-LUA_LIT_RE = re.compile(r'"([^"\\\r\n]{1,42})"')
+LUA_LIT_RE = re.compile(r'(?<!\[)"([^"\\\r\n]{1,500})"')
+LUA_SQ_RE = re.compile(r"(?<!\[)'([^'\\\r\n]{1,500})'")
+ASSET_EXT_RE = re.compile(r"\.(?:png|jpg|jpeg|webp|plist|pb|json|exportjson|csb|fnt|ttf|mp3|wav|ogg|lua|db)$", re.I)
+SKIP_LUA_SUBSTR = ("MainTestScene.lua", "advConsole", "TestScene", "_Test.lua", "Debug", "Logger.lua")
+SKIP_LUA_LINE_CALLS = ("Logger.", "print(", "cclog(", "CCLuaLog(", "assert(", "error(")
 
 OMG_TERMS = [
     ("[法术]", "[Pháp Thuật]"),
@@ -191,8 +195,23 @@ def translate_text(cn: str, glossary: dict[str, str], allow_draft: bool = True) 
     return re.sub(r" +", " ", out).strip()
 
 
+def is_clean_ui_utf8(s: str) -> bool:
+    if not s or "\ufffd" in s:
+        return False
+    for ch in s:
+        o = ord(ch)
+        if (o < 0x20 and ch not in ("\n", "\r", "\t")) or o == 0x7F:
+            return False
+    return True
+
+
+def is_asset_path(s: str) -> bool:
+    st = s.strip()
+    return bool(ASSET_EXT_RE.search(st) or ":\\" in st or "EditorDefaultRes" in st or "GUI/" in st or "res/" in st)
+
+
 def patch_pb_bytes(data: bytes, glossary: dict[str, str]) -> bytes | None:
-    """Walk protobuf wire format recursively and translate UTF-8 length-delimited strings."""
+    """Walk protobuf wire format recursively and translate ONLY clean UTF-8 UI strings (never floats or asset paths)."""
     out = bytearray()
     i = 0
     changed = False
@@ -208,17 +227,24 @@ def patch_pb_bytes(data: bytes, glossary: dict[str, str]) -> bytes | None:
             if not (b & 0x80):
                 break
             shift += 7
+            if shift > 63:
+                return None
         wt = tag & 7
         if wt == 0:
             while i < n and (data[i] & 0x80):
                 i += 1
-            if i < n:
-                i += 1
+            if i >= n:
+                return None
+            i += 1
             out.extend(data[tag_start:i])
         elif wt == 1:
+            if i + 8 > n:
+                return None
             i += 8
             out.extend(data[tag_start:i])
         elif wt == 5:
+            if i + 4 > n:
+                return None
             i += 4
             out.extend(data[tag_start:i])
         elif wt == 2:
@@ -231,6 +257,8 @@ def patch_pb_bytes(data: bytes, glossary: dict[str, str]) -> bytes | None:
                 if not (b & 0x80):
                     break
                 shift += 7
+                if shift > 35:
+                    return None
             if i + length > n:
                 return None
             payload = data[i : i + length]
@@ -242,9 +270,9 @@ def patch_pb_bytes(data: bytes, glossary: dict[str, str]) -> bytes | None:
             else:
                 try:
                     s = payload.decode("utf-8")
-                    if CJK_RE.search(s):
+                    if is_clean_ui_utf8(s) and not is_asset_path(s) and CJK_RE.search(s):
                         tr = translate_text(s, glossary, allow_draft=True)
-                        if tr != s:
+                        if tr != s and is_clean_ui_utf8(tr):
                             payload = tr.encode("utf-8")
                             changed = True
                 except UnicodeDecodeError:
@@ -418,9 +446,10 @@ def patch_extracted_resources(res_dir: Path, crypto: MasterCrypto, glossary: dic
 
         elif low.endswith(".pb"):
             raw = fp.read_bytes()
-            new_pb = patch_pb_bytes(raw, glossary)
+            plain, hdr = crypto.decrypt_bytes(raw)
+            new_pb = patch_pb_bytes(plain, glossary)
             if new_pb is not None:
-                fp.write_bytes(new_pb)
+                fp.write_bytes(crypto.encrypt_bytes(new_pb, hdr) if hdr is not None else new_pb)
                 patched += 1
 
         elif low.endswith("properties.lua"):
@@ -459,19 +488,37 @@ def patch_extracted_resources(res_dir: Path, crypto: MasterCrypto, glossary: dic
                     patched += 1
 
         elif low.endswith(".lua"):
+            if any(sk in rel for sk in SKIP_LUA_SUBSTR):
+                continue
             plain, hdr = crypto.decrypt_bytes(fp.read_bytes())
             if hdr is not None:
                 txt = plain.decode("utf-8", errors="replace")
                 if CJK_RE.search(txt):
                     def _sub_lua(m):
                         orig = m.group(1)
-                        if not CJK_RE.search(orig):
+                        if not CJK_RE.search(orig) or is_asset_path(orig):
                             return m.group(0)
                         tr = translate_text(orig, glossary, allow_draft=False)
                         if is_safe_lua_literal(orig, tr):
                             return f'"{tr}"'
                         return m.group(0)
-                    new_txt = LUA_LIT_RE.sub(_sub_lua, txt)
+                    def _sub_lua_sq(m):
+                        orig = m.group(1)
+                        if not CJK_RE.search(orig) or is_asset_path(orig):
+                            return m.group(0)
+                        tr = translate_text(orig, glossary, allow_draft=False)
+                        if tr and tr != orig and "'" not in tr and "\\" not in tr and "\n" not in tr and "\r" not in tr and orig.count("%") == tr.count("%"):
+                            return f"'{tr}'"
+                        return m.group(0)
+                    out_lines = []
+                    for line in txt.splitlines(keepends=True):
+                        if line.lstrip().startswith("--") or any(c in line for c in SKIP_LUA_LINE_CALLS):
+                            out_lines.append(line)
+                            continue
+                        nl = LUA_LIT_RE.sub(_sub_lua, line)
+                        nl = LUA_SQ_RE.sub(_sub_lua_sq, nl)
+                        out_lines.append(nl)
+                    new_txt = "".join(out_lines)
                     if new_txt != txt:
                         fp.write_bytes(crypto.encrypt_bytes(new_txt.encode("utf-8"), hdr))
                         patched += 1
