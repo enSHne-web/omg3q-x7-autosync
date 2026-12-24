@@ -562,9 +562,11 @@ def download_file(url: str, dst: Path, fallback_url: str | None = None):
 
 def cleanup_hf_repo(api, manifest: dict):
     """Remove obsolete APKs / stray res_part zips not in manifest, then squash Git LFS history."""
-    keep = {".gitattributes", "README.md", "manifest.json"}
+    keep = {".gitattributes", "README.md", "manifest.json", "OMG3Q_X7_VietHoa_v7_Lite.apk"}
     if manifest.get("apk"):
         keep.add(manifest["apk"])
+    if manifest.get("apk_lite"):
+        keep.add(manifest["apk_lite"])
     for p in manifest.get("parts", []):
         if p.get("filename"):
             keep.add(p["filename"])
@@ -588,6 +590,95 @@ def cleanup_hf_repo(api, manifest: dict):
     print("   History squashed successfully!")
 
 
+def sha256_file_streaming(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            chunk = f.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verify_zip_structure(zip_path: Path) -> tuple[int, int, str]:
+    """Verify ZIP has explicit directory entries, no zip-slip, non-zero files, and return (size, file_count, sha256)."""
+    if not zip_path.exists():
+        raise RuntimeError(f"ZIP not found: {zip_path}")
+    dir_entries: set[str] = set()
+    file_count = 0
+    needed_dirs: set[str] = set()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        bad = zf.testzip()
+        if bad is not None:
+            raise RuntimeError(f"Corrupt ZIP entry detected: {bad}")
+        for info in zf.infolist():
+            name = info.filename
+            if not name or name.startswith("/") or name.startswith("\\") or ".." in name.split("/"):
+                raise RuntimeError(f"Unsafe ZIP path detected: {name}")
+            if name.endswith("/"):
+                dir_entries.add(name)
+            else:
+                file_count += 1
+                parts = name.split("/")
+                for i in range(1, len(parts)):
+                    needed_dirs.add("/".join(parts[:i]) + "/")
+    if file_count == 0:
+        raise RuntimeError(f"ZIP contains zero files: {zip_path}")
+    missing_dirs = sorted(needed_dirs - dir_entries)
+    if missing_dirs:
+        raise RuntimeError(f"ZIP missing {len(missing_dirs)} explicit directory entries (e.g. {missing_dirs[:3]})")
+    size = zip_path.stat().st_size
+    sha256 = sha256_file_streaming(zip_path)
+    return size, file_count, sha256
+
+
+def verify_remote_hf_file(part_name: str, expected_size: int, expected_sha256: str, max_attempts: int = 3) -> None:
+    """Download uploaded file back from Hugging Face via streaming and verify exact size + SHA-256."""
+    url = f"https://huggingface.co/datasets/{HF_REPO}/resolve/main/{part_name}"
+    last_err = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "OMG3Q-Sync-Verify/2.0", "Cache-Control": "no-cache"})
+            h = hashlib.sha256()
+            got_bytes = 0
+            with urllib.request.urlopen(req, timeout=180) as r:
+                while True:
+                    chunk = r.read(65536)
+                    if not chunk:
+                        break
+                    h.update(chunk)
+                    got_bytes += len(chunk)
+            got_sha = h.hexdigest()
+            if got_bytes != expected_size:
+                raise RuntimeError(f"Remote size mismatch: got {got_bytes} != expected {expected_size}")
+            if got_sha.lower() != expected_sha256.lower():
+                raise RuntimeError(f"Remote SHA-256 mismatch: got {got_sha} != expected {expected_sha256}")
+            print(f"   Remote HF verification PASSED ({got_bytes} bytes, SHA256={got_sha})")
+            return
+        except Exception as e:
+            last_err = e
+            print(f"   [Verify retry {attempt}/{max_attempts}] failed: {e}")
+            if attempt < max_attempts:
+                time.sleep(5 * attempt)
+    raise RuntimeError(f"Remote HF verification FAILED for {part_name}; keeping old manifest.json intact: {last_err}")
+
+
+def write_sync_log(cur_ver: str, new_ver: str, part_name: str, size: int, sha256: str, status: str) -> None:
+    summary = (
+        f"### OMG3Q X7 VietSub Sync Log (Internal Test)\n"
+        f"- **Version:** `{cur_ver}` -> `{new_ver}`\n"
+        f"- **Package:** `{part_name}` ({size} bytes / {size / 1048576:.2f} MiB)\n"
+        f"- **SHA-256:** `{sha256}`\n"
+        f"- **Result:** `{status}`\n"
+    )
+    print(summary)
+    gh_sum = os.environ.get("GITHUB_STEP_SUMMARY", "").strip()
+    if gh_sum:
+        with open(gh_sum, "a", encoding="utf-8") as sf:
+            sf.write(summary + "\n")
+
+
 def run_self_test():
     # Verify escaped \~ (BabelTime comma escape) is allowed while raw delimiters & % mismatches are blocked
     assert sanitize_db_cell("少年，英雄", "Thiếu niên\\~ anh hùng") == "Thiếu niên\\~ anh hùng", "Escaped \\~ must be allowed"
@@ -604,6 +695,31 @@ def run_self_test():
     assert is_safe_lua_literal("攻击+%d%%", "Công+%d%%")
     assert not is_safe_lua_literal("攻击+%d%%", 'Công "+%d%%')
     assert not is_safe_lua_literal("攻击+%d", "Công+")
+    # Verify ZIP structure gate (good ZIP passes, missing dir entry fails, zip-slip fails)
+    with tempfile.TemporaryDirectory() as td:
+        td_p = Path(td)
+        good_z = td_p / "good.zip"
+        with zipfile.ZipFile(good_z, "w") as zf:
+            zf.writestr("Resources/", b"")
+            zf.writestr("Resources/a.txt", b"ok")
+        sz, cnt, sha = verify_zip_structure(good_z)
+        assert sz > 0 and cnt == 1 and len(sha) == 64
+        nodir_z = td_p / "nodir.zip"
+        with zipfile.ZipFile(nodir_z, "w") as zf:
+            zf.writestr("Resources/a.txt", b"ok")
+        try:
+            verify_zip_structure(nodir_z)
+            raise AssertionError("nodir_z should have failed")
+        except RuntimeError:
+            pass
+        slip_z = td_p / "slip.zip"
+        with zipfile.ZipFile(slip_z, "w") as zf:
+            zf.writestr("../evil.txt", b"x")
+        try:
+            verify_zip_structure(slip_z)
+            raise AssertionError("slip_z should have failed")
+        except RuntimeError:
+            pass
 
 
 def main():
@@ -713,8 +829,8 @@ def main():
             for fp, arc in files_to_zip:
                 zout.write(fp, arc)
 
-        size = out_zip.stat().st_size
-        sha256 = hashlib.sha256(out_zip.read_bytes()).hexdigest()
+        size, file_count, sha256 = verify_zip_structure(out_zip)
+        print(f"   Local ZIP verified: {part_name} ({size} bytes / {size / 1048576:.2f} MiB, {file_count} files, SHA256={sha256})")
         # Keep base res_part_01..15 + single merged res_part_16.zip
         manifest["parts"] = [p for p in manifest["parts"] if p["filename"] != part_name]
         manifest["parts"].append({"filename": part_name, "size": size, "sha256": sha256})
@@ -729,12 +845,20 @@ def main():
         from huggingface_hub import HfApi
 
         api = HfApi(token=hf_token)
-        print(f"3. Uploading merged {part_name} ({size / 1048576:.2f} MB) and manifest.json to {HF_REPO}...")
-        api.upload_file(path_or_fileobj=str(out_zip), path_in_repo=part_name, repo_id=HF_REPO, repo_type="dataset")
-        api.upload_file(path_or_fileobj=str(mf_out), path_in_repo="manifest.json", repo_id=HF_REPO, repo_type="dataset")
-        print("4. Cleaning obsolete files and squashing HF history...")
-        cleanup_hf_repo(api, manifest)
-        print(f"DONE! Synced {cur_ver} -> {new_ver} into merged {part_name}.")
+        try:
+            print(f"3. Uploading merged {part_name} ({size / 1048576:.2f} MiB) to {HF_REPO}...")
+            api.upload_file(path_or_fileobj=str(out_zip), path_in_repo=part_name, repo_id=HF_REPO, repo_type="dataset")
+            print(f"4. Verifying uploaded {part_name} on Hugging Face before updating manifest.json...")
+            verify_remote_hf_file(part_name, size, sha256)
+            print("5. Uploading updated manifest.json...")
+            api.upload_file(path_or_fileobj=str(mf_out), path_in_repo="manifest.json", repo_id=HF_REPO, repo_type="dataset")
+            print("6. Cleaning obsolete files and squashing HF history (force_cleanup=true)...")
+            cleanup_hf_repo(api, manifest)
+            write_sync_log(cur_ver, new_ver, part_name, size, sha256, "SUCCESS")
+            print(f"DONE! Synced {cur_ver} -> {new_ver} into merged {part_name}.")
+        except Exception as sync_err:
+            write_sync_log(cur_ver, new_ver, part_name, size, sha256, f"FAILED (old manifest preserved): {sync_err}")
+            raise
 
 
 if __name__ == "__main__":

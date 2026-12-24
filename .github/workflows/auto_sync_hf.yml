@@ -11,6 +11,10 @@ on:
         default: 'false'
         type: boolean
 
+concurrency:
+  group: hf-vietsub-sync
+  cancel-in-progress: false
+
 jobs:
   sync:
     runs-on: ubuntu-latest
