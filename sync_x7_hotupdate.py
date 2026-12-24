@@ -560,9 +560,71 @@ def download_file(url: str, dst: Path, fallback_url: str | None = None):
     raise last_err
 
 
-def cleanup_hf_repo(api, manifest: dict):
-    """Remove obsolete APKs / stray res_part zips not in manifest, then squash Git LFS history."""
-    keep = {".gitattributes", "README.md", "manifest.json", "OMG3Q_X7_VietHoa_v7_Lite.apk"}
+def compute_baseline_id(parts: list[dict]) -> str:
+    lines = [f"{p['filename']}:{p['size']}:{p['sha256'].lower()}" for p in parts]
+    return "base_" + hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()[:16]
+
+
+def index_zip_resources(zip_path: Path) -> dict[str, tuple[int, str]]:
+    protected = {"scripts/system/Application.lua", "scripts/system/Updater.lua", "scripts/main.lua"}
+    out: dict[str, tuple[int, str]] = {}
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir() or info.filename.endswith("/") or not info.filename.startswith("Resources/"):
+                continue
+            rel = info.filename[len("Resources/"):]
+            if not rel or rel in protected:
+                continue
+            h = hashlib.sha256()
+            sz = 0
+            with zf.open(info, "r") as ef:
+                while True:
+                    b = ef.read(65536)
+                    if not b:
+                        break
+                    h.update(b)
+                    sz += len(b)
+            out[rel] = (sz, h.hexdigest())
+    return out
+
+
+def build_verified_delta_patch(base_zip: Path, target_zip: Path, out_patch: Path) -> dict:
+    base_idx = index_zip_resources(base_zip)
+    target_idx = index_zip_resources(target_zip)
+    changed = sorted(k for k in target_idx if k not in base_idx or target_idx[k] != base_idx[k])
+    deleted = sorted(k for k in base_idx if k not in target_idx)
+    del_bytes = ("\n".join(deleted) + ("\n" if deleted else "")).encode("utf-8")
+    del_sha = hashlib.sha256(del_bytes).hexdigest()
+    dirs: set[str] = set()
+    for rel in changed:
+        arc = "Resources/" + rel
+        segs = arc.split("/")
+        for i in range(1, len(segs)):
+            dirs.add("/".join(segs[:i]) + "/")
+    with zipfile.ZipFile(target_zip, "r") as zt, zipfile.ZipFile(out_patch, "w", compression=zipfile.ZIP_DEFLATED) as zp:
+        for d in sorted(dirs):
+            zi = zipfile.ZipInfo(d)
+            zi.external_attr = 0o40755 << 16
+            zp.writestr(zi, b"")
+        if deleted:
+            zp.writestr("delete_list.txt", del_bytes)
+        for rel in changed:
+            arc = "Resources/" + rel
+            zp.writestr(arc, zt.read(arc))
+    # Strict byte-for-byte tree equivalence verification
+    sim = dict(base_idx)
+    for d in deleted:
+        sim.pop(d, None)
+    sim.update(index_zip_resources(out_patch))
+    if sim != target_idx:
+        raise RuntimeError(f"Delta patch tree equivalence FAILED! diff={len(set(sim) ^ set(target_idx))}")
+    sz, cnt, sha = verify_zip_structure(out_patch)
+    return {"size": sz, "sha256": sha, "file_count": cnt, "delete_count": len(deleted), "delete_list_sha256": del_sha}
+
+
+def cleanup_hf_repo(api, manifest: dict, manifest_v2: dict | None = None):
+    """Remove obsolete APKs / stray res_part or patch zips not in manifests, then squash Git LFS history."""
+    keep = {".gitattributes", "README.md", "manifest.json", "manifest_v2.json", "OMG3Q_X7_VietHoa_v7_Lite.apk"}
     if manifest.get("apk"):
         keep.add(manifest["apk"])
     if manifest.get("apk_lite"):
@@ -570,13 +632,17 @@ def cleanup_hf_repo(api, manifest: dict):
     for p in manifest.get("parts", []):
         if p.get("filename"):
             keep.add(p["filename"])
+    if manifest_v2:
+        for p in manifest_v2.get("patches", []):
+            if p.get("filename"):
+                keep.add(p["filename"])
 
     files = api.list_repo_files(repo_id=HF_REPO, repo_type="dataset")
     deleted = 0
     for f in files:
         if f in keep:
             continue
-        if f.endswith(".apk") or f.startswith("res_part_"):
+        if f.endswith(".apk") or f.startswith("res_part_") or f.startswith("patch_"):
             print(f"   Deleting obsolete file from HF: {f}")
             api.delete_file(path_in_repo=f, repo_id=HF_REPO, repo_type="dataset", commit_message=f"Remove obsolete {f}")
             deleted += 1
@@ -755,7 +821,14 @@ def main():
                 raise RuntimeError("HF_TOKEN environment variable is required for cleanup")
             from huggingface_hub import HfApi
 
-            cleanup_hf_repo(HfApi(token=hf_token), manifest)
+            mf_v2 = None
+            try:
+                v2_url = f"https://huggingface.co/datasets/{HF_REPO}/raw/main/manifest_v2.json"
+                with urllib.request.urlopen(v2_url, timeout=20) as r2:
+                    mf_v2 = json.loads(r2.read().decode("utf-8"))
+            except Exception as e2:
+                print(f"   No manifest_v2.json found ({e2}); keeping legacy files only.")
+            cleanup_hf_repo(HfApi(token=hf_token), manifest, mf_v2)
         return
 
     latest_pkg = scripts[-1]
@@ -782,14 +855,16 @@ def main():
         merged_res.mkdir(parents=True, exist_ok=True)
 
         # Merge into existing res_part_16.zip so we never accumulate res_part_17, 18, 19...
+        prev_base_id = compute_baseline_id(manifest["parts"])
+        existing_p16 = tmp_p / "existing_part16.zip"
+        has_prev_p16 = False
         existing_p16_url = f"https://huggingface.co/datasets/{HF_REPO}/resolve/main/{part_name}"
         try:
-            existing_p16 = tmp_p / "existing_part16.zip"
-            print(f"   Downloading existing {part_name} to merge in-place...")
+            print(f"   Downloading existing {part_name} (baseline {prev_base_id}) to merge in-place...")
             download_file(existing_p16_url, existing_p16)
             with zipfile.ZipFile(existing_p16, "r") as zf:
                 zf.extractall(tmp_p)
-            existing_p16.unlink()
+            has_prev_p16 = True
         except Exception as e:
             print(f"   No existing {part_name} to merge ({e}), creating fresh.")
 
@@ -838,9 +913,45 @@ def main():
         manifest["x7_tar_version"] = new_ver
         manifest["x7_svn"] = latest_pkg.get("mSvnVer", manifest.get("x7_svn", 0))
         manifest["x7_csv_svn"] = latest_pkg.get("mCsvSvnVer", manifest.get("x7_csv_svn", 0))
+        new_target_id = compute_baseline_id(manifest["parts"])
+
+        # Build verified delta patch from prev_base_id -> new_target_id
+        patch_meta = None
+        patch_zip = None
+        if has_prev_p16 and prev_base_id != new_target_id:
+            patch_name = f"patch_{prev_base_id}_to_{new_target_id}.zip"
+            patch_zip = tmp_p / patch_name
+            p_stats = build_verified_delta_patch(existing_p16, out_zip, patch_zip)
+            patch_meta = {
+                "base_id": prev_base_id,
+                "target_id": new_target_id,
+                "filename": patch_name,
+                "size": p_stats["size"],
+                "sha256": p_stats["sha256"],
+                "delete_count": p_stats["delete_count"],
+                "delete_list_sha256": p_stats["delete_list_sha256"],
+            }
+            print(f"   Delta patch verified: {patch_name} ({p_stats['size']} bytes / {p_stats['size']/1048576:.2f} MiB, deletes={p_stats['delete_count']})")
+
+        manifest_v2 = {
+            "schema_version": 2,
+            "apk": manifest.get("apk", "OMG3Q_X7_VietHoa_v7.apk"),
+            "apk_lite": manifest.get("apk_lite", "OMG3Q_X7_VietHoa_v7_Lite.apk"),
+            "apk_size": manifest.get("apk_size", 0),
+            "x7_tar_version": new_ver,
+            "x7_svn": manifest["x7_svn"],
+            "x7_csv_svn": manifest["x7_csv_svn"],
+            "target_id": new_target_id,
+            "total_parts": len(manifest["parts"]),
+            "full_parts": manifest["parts"],
+            "full_fallback": manifest["parts"][-1],
+            "patches": [patch_meta] if patch_meta else [],
+        }
 
         mf_out = tmp_p / "manifest.json"
         mf_out.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        mf_v2_out = tmp_p / "manifest_v2.json"
+        mf_v2_out.write_text(json.dumps(manifest_v2, ensure_ascii=False, indent=2), encoding="utf-8")
 
         from huggingface_hub import HfApi
 
@@ -848,16 +959,22 @@ def main():
         try:
             print(f"3. Uploading merged {part_name} ({size / 1048576:.2f} MiB) to {HF_REPO}...")
             api.upload_file(path_or_fileobj=str(out_zip), path_in_repo=part_name, repo_id=HF_REPO, repo_type="dataset")
-            print(f"4. Verifying uploaded {part_name} on Hugging Face before updating manifest.json...")
+            if patch_zip and patch_meta:
+                print(f"3b. Uploading delta {patch_meta['filename']} ({patch_meta['size'] / 1048576:.2f} MiB) to {HF_REPO}...")
+                api.upload_file(path_or_fileobj=str(patch_zip), path_in_repo=patch_meta["filename"], repo_id=HF_REPO, repo_type="dataset")
+            print(f"4. Verifying uploaded artifacts on Hugging Face before updating manifests...")
             verify_remote_hf_file(part_name, size, sha256)
-            print("5. Uploading updated manifest.json...")
+            if patch_meta:
+                verify_remote_hf_file(patch_meta["filename"], patch_meta["size"], patch_meta["sha256"])
+            print("5. Uploading updated manifest.json (v1 legacy) and manifest_v2.json (v2 delta)...")
             api.upload_file(path_or_fileobj=str(mf_out), path_in_repo="manifest.json", repo_id=HF_REPO, repo_type="dataset")
+            api.upload_file(path_or_fileobj=str(mf_v2_out), path_in_repo="manifest_v2.json", repo_id=HF_REPO, repo_type="dataset")
             print("6. Cleaning obsolete files and squashing HF history (force_cleanup=true)...")
-            cleanup_hf_repo(api, manifest)
+            cleanup_hf_repo(api, manifest, manifest_v2)
             write_sync_log(cur_ver, new_ver, part_name, size, sha256, "SUCCESS")
-            print(f"DONE! Synced {cur_ver} -> {new_ver} into merged {part_name}.")
+            print(f"DONE! Synced {cur_ver} -> {new_ver} (target_id={new_target_id}).")
         except Exception as sync_err:
-            write_sync_log(cur_ver, new_ver, part_name, size, sha256, f"FAILED (old manifest preserved): {sync_err}")
+            write_sync_log(cur_ver, new_ver, part_name, size, sha256, f"FAILED (old manifests preserved): {sync_err}")
             raise
 
 
